@@ -1,0 +1,54 @@
+# Example only. Copy into a project's .github/workflows/ and adjust the
+# requirement and test paths. Replace the tool ref with a reviewed full commit SHA.
+name: RDD PR check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+
+jobs:
+  check-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v6
+        with:
+          path: project
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the RDD tool
+        uses: actions/checkout@v6
+        with:
+          repository: plaonn/requirement-driven-development
+          ref: REPLACE_WITH_FULL_COMMIT_SHA
+          path: rdd-tool
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check the PR trace
+        env:
+          # Pass the description through the environment; never splice it into the script.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          mode=()
+          if [ "$IS_DRAFT" = "true" ]; then mode=(--warn); fi
+          printf '%s' "$PR_BODY" | python3 -I rdd-tool/tools/rdd/rdd.py check-pr \
+            --repo project \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --trace - \
+            --requirements REQUIREMENTS.md \
+            --json \
+            "${mode[@]}"
