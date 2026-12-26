@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from textwrap import shorten
 
 
@@ -803,6 +804,10 @@ def parse_contract_fields(lines: list[str]) -> dict[str, str]:
 
 def parse_requirement_entries(path: Path, *, display_name: str | None = None) -> list[RequirementEntry]:
     text = path.read_text(encoding="utf-8")
+    return requirement_entries_from_text(text, display_name or path.name)
+
+
+def requirement_entries_from_text(text: str, display_name: str) -> list[RequirementEntry]:
     lines = text.splitlines()
     headings = markdown_headings(lines)
     entries: list[RequirementEntry] = []
@@ -835,7 +840,7 @@ def parse_requirement_entries(path: Path, *, display_name: str | None = None) ->
             RequirementEntry(
                 key=key,
                 title=title,
-                file=display_name or path.name,
+                file=display_name,
                 line=start + 1,
                 fields=parse_contract_fields(lines[start + 1 : end]),
             )
@@ -1348,6 +1353,514 @@ def command_ready(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+PR_SCHEMA_VERSION = "rdd.pr.v1"
+
+PR_TRACE_HEADING = "rdd trace"
+
+PR_FIELD_LABELS = {
+    "goal": "Goal",
+    "reference": "Requirement reference",
+    "statement": "Requirement",
+    "scope": "Scope",
+    "non_goals": "Non-goals",
+    "spec": "Spec",
+    "evidence": "Acceptance evidence",
+    "requirement_changes": "Requirement changes",
+    "behavior": "Behavior",
+    "decision": "Requirement decision",
+    "test_changes": "Test changes",
+}
+
+PR_FIELD_ALIASES = {
+    **{label.lower(): field for field, label in PR_FIELD_LABELS.items()},
+    "non goals": "non_goals",
+    "목표": "goal",
+    "요구사항 참조": "reference",
+    "요구사항": "statement",
+    "범위": "scope",
+    "비목표": "non_goals",
+    "명세": "spec",
+    "인수 증거": "evidence",
+    "요구사항 변경": "requirement_changes",
+    "동작": "behavior",
+    "요구사항 판단": "decision",
+    "테스트 변경": "test_changes",
+}
+
+PR_ALWAYS_REQUIRED = (
+    "goal",
+    "reference",
+    "scope",
+    "non_goals",
+    "spec",
+    "evidence",
+    "requirement_changes",
+    "behavior",
+    "test_changes",
+)
+
+PR_NOT_CHECKED = (
+    "Whether the requirement, spec, implementation, and evidence agree in meaning.",
+    "Whether behavior actually changed, or whether a requirement edit is material.",
+    "Whether acceptance evidence is true, reproducible, or sufficient; links are not opened.",
+    "Whether a user or stakeholder approved any change.",
+)
+
+NONE_VALUES = {"none", "없음"}
+
+
+@dataclass
+class Finding:
+    code: str
+    severity: str
+    message: str
+    field: str = ""
+    identifier: str = ""
+
+
+def run_git(repo: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", "--literal-pathspecs", "-C", str(repo), *args],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"git {args[0]} failed: {detail or 'no matching commit'}")
+    return result.stdout
+
+
+def resolve_commit(repo: Path, ref: str) -> str:
+    return run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+
+
+def repo_relative(value: str) -> str:
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Path must be relative to the repository root: {value}")
+    return path.as_posix()
+
+
+def tree_entries(repo: Path, commit: str, source: str) -> list[tuple[str, str]]:
+    output = run_git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", source)
+    entries: list[tuple[str, str]] = []
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        meta, _tab, name = record.partition(b"\t")
+        entries.append((meta.split()[0].decode(), name.decode("utf-8")))
+    return entries
+
+
+def requirements_at_commit(repo: Path, commit: str, sources: list[str]) -> tuple[list[RequirementEntry], set[str]]:
+    """Read requirement entries from a commit, using the same source rules as `validate`."""
+    paths: set[str] = set()
+    found: set[str] = set()
+    for source in sources:
+        for mode, name in tree_entries(repo, commit, source):
+            explicit = name == source
+            relative = PurePosixPath(name) if explicit or source == "." else PurePosixPath(name).relative_to(source)
+            is_markdown = name.lower().endswith(".md")
+            if explicit and not is_markdown:
+                raise ValueError(f"Requirement source must be Markdown: {source}")
+            if not explicit and (
+                not is_markdown
+                or relative.name.lower() == "readme.md"
+                or any(part.startswith(".") for part in relative.parts)
+            ):
+                continue
+            if not mode.startswith("100"):
+                raise ValueError(f"Requirement source must be a regular file: {name}")
+            paths.add(name)
+            found.add(source)
+
+    entries: list[RequirementEntry] = []
+    for name in sorted(paths):
+        text = run_git(repo, "cat-file", "blob", f"{commit}:{name}").decode("utf-8")
+        entries.extend(requirement_entries_from_text(text, name))
+    return entries, found
+
+
+def requirement_blocks(repo: Path, commit: str, entries: list[RequirementEntry]) -> dict[str, list[str]]:
+    """Return the own text of each entry: title and body, without nested headings' requirements."""
+    blocks: dict[str, list[str]] = {}
+    cache: dict[str, list[str]] = {}
+    starts: dict[str, set[int]] = {}
+    for entry in entries:
+        starts.setdefault(entry.file, set()).add(entry.line - 1)
+
+    for entry in entries:
+        if entry.file not in cache:
+            cache[entry.file] = run_git(repo, "cat-file", "blob", f"{commit}:{entry.file}").decode("utf-8").splitlines()
+        lines = cache[entry.file]
+        start = entry.line - 1
+        level = len(lines[start]) - len(lines[start].lstrip("#"))
+        end = len(lines)
+        for next_start, next_level, _heading, _field in markdown_headings(lines):
+            if next_start > start and (next_level <= level or next_start in starts[entry.file]):
+                end = next_start
+                break
+        body = [line.rstrip() for line in lines[start + 1 : end] if line.strip()]
+        blocks.setdefault(entry.key, []).append("\n".join([entry.title, *body]))
+    return {key: sorted(value) for key, value in blocks.items()}
+
+
+def parse_pr_trace(text: str) -> tuple[dict[str, str], list[Finding]]:
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", text.lstrip("\ufeff"), flags=re.DOTALL)
+    lines = text.splitlines()
+    headings = markdown_headings(lines)
+    matches = [item for item in headings if normalize_heading(item[2]) == PR_TRACE_HEADING]
+    if len(matches) != 1:
+        code = "ambiguous_trace" if matches else "missing_trace"
+        message = f"Expected exactly one 'RDD trace' heading; found {len(matches)}."
+        return {}, [Finding(code, "error", message)]
+
+    start, level, _heading, _field = matches[0]
+    end = next((index for index, depth, _h, _f in headings if index > start and depth <= level), len(lines))
+    heading_lines = {index for index, _depth, _h, _f in headings}
+
+    values: dict[str, list[str]] = {}
+    findings: list[Finding] = []
+    current: list[str] | None = None
+    in_fence = False
+    for index in range(start + 1, end):
+        line = lines[index]
+        if is_fence(line):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line.strip():
+            continue
+        if index in heading_lines:
+            current = None
+            continue
+        if line[0] in " \t":
+            if current is not None:
+                current.append(line.strip())
+            continue
+        match = re.match(r"^(?:[-*]\s+)?([^:\n]{1,60}):(.*)$", line)
+        field = PR_FIELD_ALIASES.get(normalize_heading(match.group(1))) if match else None
+        if not match or not field:
+            current = None
+            continue
+        if field in values:
+            findings.append(
+                Finding("duplicate_field", "error", f"{PR_FIELD_LABELS[field]} is declared more than once.", field)
+            )
+        current = values.setdefault(field, [])
+        current.append(match.group(2).strip().lstrip("*").strip())
+
+    return {field: "\n".join(part for part in parts if part) for field, parts in values.items()}, findings
+
+
+def is_unfilled(field: str, value: str) -> bool:
+    """Detect empty or placeholder values. A filled value is not thereby a true one."""
+    if re.search(r"\b(?:TODO|TBD|FIXME)\b", re.sub(r"`[^`]*`", "", value)):
+        return True
+    if field == "evidence" and re.search(r"\[ \]", value):
+        return True
+
+    placeholder = r"todo|tbd|fixme|xxx|n/?a|pending|unknown|[-?_.…]+|<(?!https?:)[^>]*>|\[[^\]]*\]"
+    if field not in {"non_goals", "requirement_changes", "test_changes"}:
+        placeholder += "|none|없음"
+
+    meaningful = False
+    for line in value.splitlines():
+        item = re.sub(r"^(?:[-*+]|\d+[.)])(?:\s+|$)", "", line.strip())
+        item = re.sub(r"^\[[xX ]\](?:\s+|$)", "", item).strip(" `*_")
+        if field == "evidence" and re.match(r"(?:unknown|pending|not (?:yet|run|verified))\b", item, re.IGNORECASE):
+            return True
+        if item and not re.fullmatch(rf"(?:{placeholder})[.!]?", item, re.IGNORECASE):
+            meaningful = True
+    return not meaningful
+
+
+def plain_value(value: str) -> str:
+    return re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value).replace("`", "").strip()
+
+
+def parse_identifier(value: str) -> str | None:
+    value = value.strip()
+    if NUMERIC_REQUIREMENT_RE.fullmatch(value):
+        return value.upper()
+    if ROOT_REQUIREMENT_RE.fullmatch(value) or CHILD_REQUIREMENT_RE.fullmatch(value):
+        return value
+    return None
+
+
+def parse_change_declaration(value: str) -> tuple[dict[str, set[str]], list[Finding]]:
+    declared: dict[str, set[str]] = {"added": set(), "changed": set(), "removed": set()}
+    findings: list[Finding] = []
+    value = plain_value(value)
+    if value.rstrip(".").lower() in NONE_VALUES:
+        return declared, findings
+
+    seen: set[str] = set()
+    for chunk in re.split(r"[;\n]", value):
+        chunk = re.sub(r"^[-*]\s+", "", chunk.strip()).rstrip(".")
+        if not chunk:
+            continue
+        match = re.fullmatch(r"(added|changed|removed)\s*:?\s+(.+)", chunk, re.IGNORECASE)
+        identifiers = [parse_identifier(item) for item in match.group(2).split(",")] if match else []
+        if not match or not all(identifiers):
+            findings.append(
+                Finding(
+                    "invalid_change_declaration",
+                    "error",
+                    "Use 'none' or 'added ID, ID; changed ID; removed ID'.",
+                    "requirement_changes",
+                )
+            )
+            continue
+        for identifier in identifiers:
+            if identifier in seen:
+                findings.append(
+                    Finding(
+                        "ambiguous_change_declaration",
+                        "error",
+                        f"{identifier} is declared more than once.",
+                        "requirement_changes",
+                        identifier,
+                    )
+                )
+            seen.add(identifier)
+            declared[match.group(1).lower()].add(identifier)
+    return declared, findings
+
+
+def check_pr(
+    repo: Path,
+    base: str,
+    head: str,
+    sources: list[str],
+    trace_text: str,
+    test_paths: list[str],
+) -> dict:
+    repo = Path(run_git(repo, "rev-parse", "--show-toplevel").decode().rstrip("\n"))
+    base_sha = resolve_commit(repo, base)
+    head_sha = resolve_commit(repo, head)
+    merge_base = run_git(repo, "merge-base", base_sha, head_sha).decode().strip()
+    sources = [repo_relative(source) for source in sources]
+    test_paths = [repo_relative(path) for path in test_paths]
+
+    old_entries, old_found = requirements_at_commit(repo, merge_base, sources)
+    new_entries, new_found = requirements_at_commit(repo, head_sha, sources)
+    for source in sources:
+        if source not in old_found | new_found:
+            raise ValueError(f"No requirement source at base or head: {source}")
+
+    old = requirement_blocks(repo, merge_base, old_entries)
+    new = requirement_blocks(repo, head_sha, new_entries)
+    detected = {
+        "added": set(new) - set(old),
+        "changed": {key for key in set(old) & set(new) if old[key] != new[key]},
+        "removed": set(old) - set(new),
+    }
+
+    findings: list[Finding] = []
+    if sources and not old and not new:
+        findings.append(Finding("missing_hierarchy", "error", "No requirement entries found in the given sources."))
+    for key, blocks in sorted(new.items()):
+        if len(blocks) > 1:
+            findings.append(
+                Finding("duplicate_identifier", "error", f"{key} is defined more than once at head.", identifier=key)
+            )
+    if any(NUMERIC_REQUIREMENT_RE.fullmatch(key) for key in new) and any(
+        not NUMERIC_REQUIREMENT_RE.fullmatch(key) for key in new
+    ):
+        findings.append(Finding("mixed_hierarchy", "error", "Head mixes numeric and semantic identifiers."))
+
+    values, trace_findings = parse_pr_trace(trace_text)
+    findings.extend(trace_findings)
+    has_trace = not any(item.code in {"missing_trace", "ambiguous_trace"} for item in trace_findings)
+
+    references: list[str] = []
+    loop_local = False
+    declared: dict[str, set[str]] = {"added": set(), "changed": set(), "removed": set()}
+    behavior = ""
+
+    def usable(field: str) -> bool:
+        return field in values and not is_unfilled(field, values[field])
+
+    def require(field: str) -> None:
+        if not usable(field):
+            findings.append(
+                Finding(
+                    "placeholder_field" if values.get(field) else "missing_field",
+                    "error",
+                    f"{PR_FIELD_LABELS[field]} needs a filled value.",
+                    field,
+                )
+            )
+
+    if has_trace:
+        for field in PR_ALWAYS_REQUIRED:
+            require(field)
+
+        if usable("reference"):
+            value = plain_value(values["reference"])
+            if value.lower() == "loop-local":
+                loop_local = True
+                require("statement")
+            else:
+                for item in re.split(r"[,\n]", value):
+                    item = re.sub(r"^[-*]\s+", "", item.strip())
+                    if not item:
+                        continue
+                    identifier = parse_identifier(item)
+                    if not identifier:
+                        findings.append(
+                            Finding(
+                                "invalid_requirement_reference",
+                                "error",
+                                "Use comma-separated requirement identifiers, or 'loop-local' alone.",
+                                "reference",
+                            )
+                        )
+                    elif identifier in references:
+                        findings.append(
+                            Finding(
+                                "ambiguous_requirement_reference",
+                                "error",
+                                f"{identifier} is referenced more than once.",
+                                "reference",
+                                identifier,
+                            )
+                        )
+                    else:
+                        references.append(identifier)
+
+        if usable("requirement_changes"):
+            declared, declaration_findings = parse_change_declaration(values["requirement_changes"])
+            findings.extend(declaration_findings)
+            for kind in ("added", "changed", "removed"):
+                for key in sorted(detected[kind] - declared[kind]):
+                    findings.append(
+                        Finding(
+                            "undeclared_requirement_change",
+                            "error",
+                            f"{key} was {kind} but is not declared as {kind}.",
+                            "requirement_changes",
+                            key,
+                        )
+                    )
+                for key in sorted(declared[kind] - detected[kind]):
+                    findings.append(
+                        Finding(
+                            "unmatched_requirement_change",
+                            "error",
+                            f"{key} is declared {kind}, but the sources do not show that.",
+                            "requirement_changes",
+                            key,
+                        )
+                    )
+
+        aliases = {
+            alias: entry.key
+            for entry in new_entries
+            for alias in split_identifiers(entry.fields.get("previous_identifiers", ""))
+        }
+        for identifier in references:
+            if identifier in new or (identifier in old and identifier in declared["removed"]):
+                continue
+            hint = f" It is a previous identifier of {aliases[identifier]}." if identifier in aliases else ""
+            findings.append(
+                Finding(
+                    "undefined_requirement_reference",
+                    "error",
+                    f"{identifier} is not defined at head.{hint}",
+                    "reference",
+                    identifier,
+                )
+            )
+
+        if usable("behavior"):
+            behavior = plain_value(values["behavior"]).rstrip(".").lower()
+            if behavior not in {"changed", "unchanged"}:
+                findings.append(
+                    Finding("invalid_behavior", "error", "Behavior must be 'changed' or 'unchanged'.", "behavior")
+                )
+                behavior = ""
+        if behavior == "changed" or any(detected.values()):
+            require("decision")
+
+    changed_tests: list[str] = []
+    if test_paths:
+        for path in test_paths:
+            if not tree_entries(repo, merge_base, path) and not tree_entries(repo, head_sha, path):
+                raise ValueError(f"No test path at base or head: {path}")
+        output = run_git(repo, "diff", "--name-only", "--no-renames", "-z", merge_base, head_sha, "--", *test_paths)
+        changed_tests = [name.decode("utf-8") for name in output.split(b"\0") if name]
+        if usable("test_changes"):
+            says_none = plain_value(values["test_changes"]).rstrip(".").lower() in NONE_VALUES
+            if says_none and changed_tests:
+                findings.append(
+                    Finding(
+                        "undeclared_test_change",
+                        "error",
+                        f"Test changes says none, but {len(changed_tests)} file(s) changed under the test paths.",
+                        "test_changes",
+                    )
+                )
+            elif not says_none and not changed_tests:
+                findings.append(
+                    Finding(
+                        "unmatched_test_change",
+                        "warning",
+                        "Test changes are declared, but no file changed under the test paths.",
+                        "test_changes",
+                    )
+                )
+
+    ready = not any(item.severity == "error" for item in findings)
+    return {
+        "schema_version": PR_SCHEMA_VERSION,
+        "status": "ready" if ready else "not_ready",
+        "base": base_sha,
+        "head": head_sha,
+        "merge_base": merge_base,
+        "requirement_sources": sources,
+        "requirement_changes": {kind: sorted(keys) for kind, keys in detected.items()},
+        "references": references,
+        "loop_local": loop_local,
+        "behavior_declared": behavior or None,
+        "test_paths": test_paths,
+        "changed_test_files": changed_tests,
+        "findings": [asdict(item) for item in findings],
+        "not_checked": list(PR_NOT_CHECKED),
+    }
+
+
+def render_pr_markdown(result: dict) -> str:
+    lines = [
+        "# RDD Check PR",
+        "",
+        f"Status: {result['status']} (mode: {result['mode']})",
+        f"Compared: {result['merge_base']}..{result['head']}",
+    ]
+    for kind, keys in result["requirement_changes"].items():
+        lines.append(f"Requirements {kind}: {', '.join(keys) or 'none'}")
+    lines.append("")
+    if result["findings"]:
+        lines.append("Findings:")
+        lines.extend(f"- {item['severity']} [{item['code']}] {item['message']}" for item in result["findings"])
+    else:
+        lines.append("No trace consistency findings.")
+    lines.extend(["", "Not checked:"])
+    lines.extend(f"- {item}" for item in result["not_checked"])
+    return "\n".join(lines) + "\n"
+
+
+def command_check_pr(args: argparse.Namespace) -> int:
+    trace_text = sys.stdin.read() if args.trace == "-" else Path(args.trace).read_text(encoding="utf-8")
+    result = check_pr(args.repo, args.base, args.head, args.requirements, trace_text, args.tests)
+    result["mode"] = "warn" if args.warn else "ready"
+    if args.json:
+        emit_json(result)
+    else:
+        print(render_pr_markdown(result), end="")
+    return 0 if args.warn or result["status"] == "ready" else 1
+
+
 def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("path", type=Path, help="Markdown file or directory to scan.")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
@@ -1405,27 +1918,45 @@ def build_parser() -> argparse.ArgumentParser:
     add_guard_options(ready, loops_required=True)
     ready.set_defaults(func=command_ready)
 
+    check = subparsers.add_parser("check-pr", help="Check a PR trace against requirement changes between commits.")
+    check.add_argument("--base", required=True, help="Base commit; comparison starts at its merge base with head.")
+    check.add_argument("--head", required=True, help="Head commit.")
+    check.add_argument("--trace", required=True, help="File holding the PR description, or - for stdin.")
+    check.add_argument("--repo", type=Path, default=Path("."), help="Git repository to read.")
+    check.add_argument(
+        "--requirements",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Repository-relative requirement file or directory; repeat as needed.",
+    )
+    check.add_argument(
+        "--tests",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Repository-relative test path whose changes must be declared; repeat as needed.",
+    )
+    check.add_argument("--warn", action="store_true", help="Report findings but exit 0.")
+    check.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
+    check.set_defaults(func=command_check_pr)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    guard = args.command in {"validate", "ready", "check-pr"}
     try:
         return args.func(args)
-    except OSError as exc:
-        print(f"rdd: {exc}", file=sys.stderr)
-        return 2 if args.command in {"validate", "ready"} else 1
-    except UnicodeError as exc:
-        if args.command not in {"validate", "ready"}:
-            raise
-        print(f"rdd: {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
-        if args.command not in {"validate", "ready"}:
+        if not guard and not isinstance(exc, OSError):
             raise
         print(f"rdd: {exc}", file=sys.stderr)
-        return 2
+        if args.command == "check-pr" and args.json:
+            emit_json({"schema_version": PR_SCHEMA_VERSION, "status": "error", "error": str(exc)})
+        return 2 if guard else 1
 
 
 if __name__ == "__main__":

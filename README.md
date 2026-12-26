@@ -156,6 +156,8 @@ python3 tools/rdd/rdd.py validate REQUIREMENTS.md --loops rdd/loops/
 python3 tools/rdd/rdd.py ready REQUIREMENTS.md --loops rdd/loops/
 ```
 
+Projects that want a lightweight pull request guard can add [a compact trace block](templates/rdd_trace.md) to the PR description and run `check-pr`, which compares requirement entries between base and head and rejects undeclared changes and unfilled fields. It does not judge meaning or approval. See [Pull request check](tools/rdd/README.md#pull-request-check).
+
 ## Existing projects
 
 When applying RDD to an existing project, do not treat existing specs, tests, or
@@ -269,6 +271,8 @@ templates/
   active_loop.md
   pull_request_template.md
   codex_prompt_template.md
+  rdd_trace.md
+  rdd_check_pr_workflow.yml
 
 examples/
   order-cancel-example.md

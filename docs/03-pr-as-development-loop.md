@@ -41,6 +41,8 @@ Requirement changes discovered:
   Did implementation or review show that the original requirement needs to change?
 ```
 
+A project that wants a mechanical guard can optionally put [the compact trace block](../templates/rdd_trace.md) in the description and run [`check-pr`](../tools/rdd/README.md#pull-request-check). It checks that declarations are filled and match requirement file changes. It does not judge meaning, so it does not replace review.
+
 ## When there is no PR
 
 RDD does not require a pull request. A solo project, local-only repository, or agent-driven workflow can use the same loop at task, change-set, or small iteration scale:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -736,6 +737,254 @@ class RddToolTest(unittest.TestCase):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = rdd.main(argv)
         return code, output.getvalue()
+
+
+def requirement_doc(*entries: tuple[str, str]) -> str:
+    return "# Requirements\n\n" + "".join(f"## {key}: Title\n\n- Requirement: {text}\n\n" for key, text in entries)
+
+
+BASE_ENTRIES = (("R0", "Outcome holds."), ("R1", "Orders stay cancellable."))
+
+TRACE_FIELDS = {
+    "Goal": "Customers keep control of orders.",
+    "Requirement reference": "R1",
+    "Scope": "Cancellation module.",
+    "Non-goals": "Refunds.",
+    "Spec": "Cancel is allowed before shipping.",
+    "Acceptance evidence": "Cancellation tests run in CI.",
+    "Requirement changes": "none",
+    "Behavior": "unchanged",
+    "Test changes": "none",
+}
+
+
+def trace_body(**overrides: str | None) -> str:
+    fields = dict(TRACE_FIELDS)
+    for name, value in overrides.items():
+        label = {
+            "reference": "Requirement reference",
+            "non_goals": "Non-goals",
+            "evidence": "Acceptance evidence",
+            "changes": "Requirement changes",
+            "tests": "Test changes",
+            "decision": "Requirement decision",
+            "statement": "Requirement",
+        }.get(name, name.capitalize())
+        if value is None:
+            fields.pop(label, None)
+        else:
+            fields[label] = value
+    return "Intro.\n\n## RDD trace\n\n" + "".join(f"- {key}: {value}\n" for key, value in fields.items())
+
+
+class CheckPrTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write("docs/req.md", requirement_doc(*BASE_ENTRIES))
+        self.write("src/app.py", "value = 1\n")
+        self.write("tests/test_app.py", "assert True\n")
+        self.base = self.commit()
+
+    def git(self, *args: str) -> str:
+        command = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        command += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, name: str, text: str) -> None:
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def run_cli(self, body: str, *extra: str, sources: tuple[str, ...] = ("docs",), base: str | None = None):
+        trace = self.root / "trace.md"
+        trace.write_text(body, encoding="utf-8")
+        argv = ["check-pr", "--repo", str(self.repo), "--base", base or self.base, "--head", "HEAD"]
+        argv += ["--trace", str(trace), "--json", *extra]
+        for source in sources:
+            argv += ["--requirements", source]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rdd.main(argv)
+        return code, json.loads(out.getvalue())
+
+    def codes(self, result: dict) -> set[tuple[str, str]]:
+        return {(item["code"], item["identifier"] or item["field"]) for item in result["findings"]}
+
+    def test_unchanged_refactor_is_ready(self) -> None:
+        self.write("src/app.py", "VALUE = 1\n")
+        head = self.commit()
+        code, result = self.run_cli(trace_body(), "--tests", "tests")
+        self.assertEqual((code, result["status"], result["findings"]), (0, "ready", []))
+        self.assertEqual((result["base"], result["head"], result["merge_base"]), (self.base, head, self.base))
+        self.assertEqual(result["references"], ["R1"])
+
+    def test_behavior_change_needs_requirement_decision(self) -> None:
+        code, result = self.run_cli(trace_body(behavior="changed"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(result), {("missing_field", "decision")})
+        code, _result = self.run_cli(trace_body(behavior="changed", decision="R1 still covers it."))
+        self.assertEqual(code, 0)
+
+    def test_additions_changes_and_removals_must_be_declared(self) -> None:
+        self.write("docs/req.md", requirement_doc(("R0", "Outcome holds."), ("R2", "Audit every cancel.")))
+        self.write("docs/more.md", "## R3: New\n\n- Requirement: Notify.\n")
+        self.commit()
+        code, result = self.run_cli(trace_body(reference="R2", decision="Re-scoped."))
+        self.assertEqual(code, 1)
+        self.assertEqual(result["requirement_changes"], {"added": ["R2", "R3"], "changed": [], "removed": ["R1"]})
+        self.assertEqual({key for code_, key in self.codes(result)}, {"R1", "R2", "R3"})
+
+        body = trace_body(reference="R1, R2", changes="added R2, R3; removed R1", decision="Re-scoped.")
+        self.assertEqual(self.run_cli(body)[0], 0)
+
+    def test_text_change_is_detected_and_false_declaration_rejected(self) -> None:
+        self.write("docs/req.md", requirement_doc(("R0", "Outcome holds."), ("R1", "Orders cancel within a day.")))
+        self.commit()
+        code, result = self.run_cli(trace_body(changes="changed R0", decision="Narrowed."))
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.codes(result), {("undeclared_requirement_change", "R1"), ("unmatched_requirement_change", "R0")}
+        )
+        self.assertEqual(self.run_cli(trace_body(changes="changed R1", decision="Narrowed."))[0], 0)
+
+    def test_moving_an_entry_and_nested_children_do_not_mark_others_changed(self) -> None:
+        nested = "## R0: Root\n\n- Requirement: Outcome.\n\n### R1: Child\n\n- Requirement: {}\n"
+        self.write("docs/req.md", nested.format("Old."))
+        base = self.commit()
+        self.write("docs/req.md", nested.format("New."))
+        self.commit()
+        _code, result = self.run_cli(trace_body(), base=base)
+        self.assertEqual(result["requirement_changes"]["changed"], ["R1"])
+
+        self.git("mv", "docs/req.md", "docs/moved.md")
+        moved_base = self.git("rev-parse", "HEAD")
+        self.commit()
+        _code, result = self.run_cli(trace_body(), base=moved_base)
+        self.assertEqual(result["requirement_changes"], {"added": [], "changed": [], "removed": []})
+
+    def test_base_branch_progress_is_not_attributed_to_the_pr(self) -> None:
+        self.git("checkout", "-q", "-b", "topic")
+        self.write("src/app.py", "value = 2\n")
+        self.commit()
+        self.git("checkout", "-q", "main")
+        self.write("docs/req.md", requirement_doc(*BASE_ENTRIES, ("R2", "Added on main.")))
+        advanced = self.commit()
+        self.git("checkout", "-q", "topic")
+        code, result = self.run_cli(trace_body(), base=advanced)
+        self.assertEqual((code, result["base"], result["merge_base"]), (0, advanced, self.base))
+
+    def test_missing_refs_duplicates_and_ambiguity(self) -> None:
+        _code, result = self.run_cli(trace_body(reference="R9"))
+        self.assertEqual(self.codes(result), {("undefined_requirement_reference", "R9")})
+        _code, result = self.run_cli(trace_body(reference="R1, R1"))
+        self.assertEqual(self.codes(result), {("ambiguous_requirement_reference", "R1")})
+        _code, result = self.run_cli(trace_body(reference="R1 and friends"))
+        self.assertEqual(self.codes(result), {("invalid_requirement_reference", "reference")})
+        _code, result = self.run_cli(trace_body(changes="updated R1"))
+        self.assertEqual(self.codes(result), {("invalid_change_declaration", "requirement_changes")})
+        _code, result = self.run_cli(trace_body() + "- Spec: Another one.\n")
+        self.assertEqual(self.codes(result), {("duplicate_field", "spec")})
+        _code, result = self.run_cli(trace_body() + "\n## RDD trace\n")
+        self.assertEqual(self.codes(result), {("ambiguous_trace", "")})
+
+        self.write("docs/dup.md", "## R1: Again\n\n- Requirement: Other.\n")
+        self.commit()
+        code, result = self.run_cli(trace_body(changes="changed R1", decision="x y."))
+        self.assertEqual(code, 1)
+        self.assertIn(("duplicate_identifier", "R1"), self.codes(result))
+
+    def test_semantic_hierarchy_and_migrated_identifier(self) -> None:
+        self.write(
+            "docs/req.md",
+            "## ROOT-REQ-ORDERS: Root\n\n- Requirement: Outcome.\n\n"
+            "## REQ-CANCEL: Cancel\n\n- Requirement: Cancellable.\n- Previous identifiers: R1\n",
+        )
+        self.commit()
+        changes = "added ROOT-REQ-ORDERS, REQ-CANCEL; removed R0, R1"
+        body = trace_body(reference="[REQ-CANCEL](docs/req.md)", changes=changes, decision="Migrated.")
+        code, result = self.run_cli(body)
+        self.assertEqual((code, result["findings"]), (0, []))
+        _code, result = self.run_cli(trace_body(reference="R9", changes=changes, decision="Migrated."))
+        self.assertEqual(self.codes(result), {("undefined_requirement_reference", "R9")})
+
+    def test_empty_and_placeholder_values_are_not_ready(self) -> None:
+        for value in ("", "TODO", "tbd", "`TODO`", "...", "<describe>", "[fill in]", "N/A", "none", "TODO: later"):
+            with self.subTest(value=value):
+                code, result = self.run_cli(trace_body(spec=value))
+                self.assertEqual(code, 1)
+                self.assertEqual({field for _code, field in self.codes(result)}, {"spec"})
+        for value in ("unknown until staging", "pending", "not run", "\n  - [ ] run tests", "\n  - [x]"):
+            with self.subTest(evidence=value):
+                self.assertEqual(self.run_cli(trace_body(evidence=value))[0], 1)
+        for value in ("<https://example.com/run/1>", "\n  - [x] unit tests in CI", "The `TODO` marker is rejected."):
+            with self.subTest(evidence=value):
+                self.assertEqual(self.run_cli(trace_body(evidence=value))[0], 0)
+        self.assertEqual(self.run_cli(trace_body(non_goals="none"))[0], 0)
+
+    def test_hidden_fenced_and_unindented_text_does_not_fill_fields(self) -> None:
+        self.assertEqual(self.run_cli(trace_body(spec="<!-- explain -->"))[0], 1)
+        self.assertEqual(self.run_cli(trace_body(spec=None) + "```\n- Spec: hidden\n```\n")[0], 1)
+        self.assertEqual(self.run_cli(trace_body(spec=None) + "- Spec:\n\nUnrelated closing remark.\n")[0], 1)
+        _code, result = self.run_cli("No trace here.\n")
+        self.assertEqual(self.codes(result), {("missing_trace", "")})
+
+    def test_shipped_template_is_not_ready_unfilled(self) -> None:
+        template = Path(__file__).resolve().parents[2] / "templates" / "rdd_trace.md"
+        code, result = self.run_cli(template.read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertEqual({field for _code, field in self.codes(result)}, set(rdd.PR_ALWAYS_REQUIRED))
+
+    def test_loop_local_needs_statement_and_no_hierarchy(self) -> None:
+        code, result = self.run_cli(trace_body(reference="loop-local"), sources=())
+        self.assertEqual((code, self.codes(result)), (1, {("missing_field", "statement")}))
+        body = trace_body(reference="loop-local", statement="Rename stays internal.")
+        code, result = self.run_cli(body, sources=())
+        self.assertEqual((code, result["loop_local"]), (0, True))
+
+    def test_test_changes_must_be_declared_when_paths_are_given(self) -> None:
+        self.write("tests/test_app.py", "assert 1\n")
+        self.commit()
+        _code, result = self.run_cli(trace_body(), "--tests", "tests")
+        self.assertEqual(self.codes(result), {("undeclared_test_change", "test_changes")})
+        self.assertEqual(result["changed_test_files"], ["tests/test_app.py"])
+        self.assertEqual(self.run_cli(trace_body(tests="Updated assertion."), "--tests", "tests")[0], 0)
+        self.assertEqual(self.run_cli(trace_body())[0], 0)
+
+    def test_unmatched_test_declaration_only_warns(self) -> None:
+        code, result = self.run_cli(trace_body(tests="Added a case."), "--tests", "tests")
+        self.assertEqual((code, result["status"], result["findings"][0]["severity"]), (0, "ready", "warning"))
+
+    def test_warn_mode_reports_without_failing(self) -> None:
+        code, result = self.run_cli(trace_body(evidence="TODO"), "--warn")
+        self.assertEqual((code, result["mode"], result["status"]), (0, "warn", "not_ready"))
+
+    def test_evidence_stays_out_of_output_and_worktree_is_untouched(self) -> None:
+        self.write("docs/req.md", requirement_doc(("R0", "Uncommitted edit.")))
+        code, result = self.run_cli(trace_body(evidence="private-evidence-marker"), "--warn")
+        self.assertEqual((code, result["status"]), (0, "ready"))
+        self.assertNotIn("private-evidence-marker", json.dumps(result))
+        self.assertEqual(self.git("status", "--porcelain"), "M docs/req.md")
+
+    def test_invocation_failures_exit_two_even_in_warn_mode(self) -> None:
+        for extra, kwargs in (
+            ((), {"base": "no-such-ref"}),
+            ((), {"sources": ("typo.md",)}),
+            ((), {"sources": ("../outside",)}),
+            (("--tests", "typo"), {}),
+        ):
+            with self.subTest(extra=extra, kwargs=kwargs):
+                code, result = self.run_cli(trace_body(), "--warn", *extra, **kwargs)
+                self.assertEqual((code, result["status"]), (2, "error"))
 
 
 if __name__ == "__main__":

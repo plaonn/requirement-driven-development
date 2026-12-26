@@ -24,6 +24,7 @@ python3 tools/rdd/rdd.py gaps <path> --json
 python3 tools/rdd/rdd.py validate <requirements-source> [<requirements-source> ...]
 python3 tools/rdd/rdd.py validate <requirements-source> --loops <active-loop-directory>
 python3 tools/rdd/rdd.py ready <requirements-source> --loops <active-loop-directory>
+python3 tools/rdd/rdd.py check-pr --base <commit> --head <commit> --trace <file|-> [--requirements <path> ...]
 ```
 
 `<path>` may be a Markdown file or a directory. Directory scans read `.md` files
@@ -237,6 +238,108 @@ Exit codes:
 
 Existing `trace`, `prompt`, and `gaps` command behavior and the
 `rdd.trace.v1` schema remain backward compatible.
+
+## Pull request check
+
+`check-pr` is an optional guard for one pull request. It compares requirement
+entries between two commits and checks that the PR description declares what
+changed and fills the minimum trace. It reads Git objects only, not the working
+tree, and needs no loop directory.
+
+```sh
+python3 tools/rdd/rdd.py check-pr \
+  --base origin/main --head HEAD \
+  --requirements REQUIREMENTS.md --requirements docs/requirements \
+  --tests tests \
+  --trace pr-body.md --json
+```
+
+Comparison runs from the merge base of `--base` and `--head` to `--head`, so
+requirement changes that landed on the base branch are not attributed to the
+pull request. CI checkouts need enough history to find that merge base.
+
+`--requirements` takes repository-relative Markdown files or directories and
+follows the source rules of `validate`. A numeric or semantic hierarchy is
+accepted. Omit it when the project has no requirement entries; every trace must
+then use `loop-local`.
+
+### Trace format
+
+Copy [the trace block](../../templates/rdd_trace.md) into the PR description.
+It links to requirement documents, which remain the source of truth.
+
+```md
+## RDD trace
+
+- Goal: Customers stay in control of their orders.
+- Requirement reference: REQ-ORDER-CANCEL
+- Scope: Cancellation module.
+- Non-goals: Refunds.
+- Spec: docs/orders.md, cancellation rules.
+- Acceptance evidence:
+  - CI run of the cancellation tests
+- Requirement changes: none
+- Behavior: unchanged
+- Test changes: none
+```
+
+- Every field above is required. Field lines are unindented; continuation lines
+  are indented. HTML comments and fenced blocks are ignored.
+- `Requirement reference` lists identifiers defined at head, or removed and
+  declared as removed. Use `loop-local` for a requirement that is not in a
+  durable document, and state it in a `Requirement` field.
+- `Requirement changes` is `none` or `added ID, ID; changed ID; removed ID`. It
+  must match the textual difference. A change to an entry's title or body counts,
+  including rewording; moving an unchanged entry between files does not. An
+  identifier migration is one removal and one addition.
+- `Behavior` is `changed` or `unchanged`. When it is `changed`, or any
+  requirement entry differs, add `Requirement decision` with the reason.
+- `Test changes` is `none` or a description. With `--tests <path>`, `none` is
+  rejected if a file under that path changed. A declared change with no matching
+  file is only a warning, since tests may live elsewhere.
+
+Empty values and placeholders such as `TODO`, `TBD`, `...`, or `<describe>` do
+not count. Acceptance evidence also fails on an unchecked checkbox or a line
+that starts with `unknown`, `pending`, or `not run`; reword a line that begins
+with one of these words for another reason. `Non-goals` may be `none`.
+
+Evidence may stay private. The check needs only a description or a pointer, does
+not open links, asks for no committed evidence file, and does not repeat field
+text in its output. A public PR description is itself public.
+
+### Modes, output, and exit codes
+
+By default any error finding exits `1`. `--warn` reports the same findings and
+exits `0`, for drafts or gradual adoption; `status` still says `not_ready`.
+Invalid paths, unreadable commits, and other execution failures exit `2` in both
+modes. `--json` emits schema `rdd.pr.v1` with the compared commit SHAs, detected
+requirement changes, references, findings, and a `not_checked` list.
+
+### What it cannot check
+
+`ready` here means the declarations are complete and consistent with the files.
+It does not mean the requirement is satisfied. The check does not judge:
+
+- whether requirement, spec, implementation, and evidence agree in meaning,
+- whether behavior changed, or whether a requirement edit is material,
+- whether evidence is true or sufficient, or a filled value is meaningful,
+- whether a `loop-local` requirement should have been a durable one,
+- whether anyone approved a change,
+- requirement text outside `R<n>`, `ROOT-REQ-*`, and `REQ-*` heading entries, or
+  in files not passed to `--requirements`,
+- tests outside the `--tests` paths.
+
+It also does not run the structural rules of `validate`; run both if wanted.
+Duplicate identifiers at head and mixed numeric and semantic identifiers are
+errors because they make references ambiguous.
+
+### GitHub Actions
+
+[The example workflow](../../templates/rdd_check_pr_workflow.yml) uses
+`contents: read`, warns on drafts, and passes the PR description through an
+environment variable. Copying it activates a check run, not a merge rule.
+Requiring it in branch protection is a separate decision. A pull request can
+edit its own workflow file, so review workflow changes.
 
 ## Test
 
